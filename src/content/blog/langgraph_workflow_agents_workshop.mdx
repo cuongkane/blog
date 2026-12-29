@@ -1,0 +1,1693 @@
+---
+title: "Workshop: Building Workflow Agents with LangGraph and LangChain"
+description: "A hands-on workshop for building LLM workflows and agents with LangGraph and LangChain: choosing between a workflow and an agent, designing state, tools, prompts and structured output, map-reduce, bounded repair loops, retries, observability, testing and cost control. Every guideline comes from two systems we run, a logistics alert analyst and a multi-agent codebase explainer, plus the current LangChain v1 tooling."
+image: "/images/langgraph_workshop/intro.webp"
+date: "2024-12-29"
+author: "cuongkane"
+published: true
+tags: ["langgraph", "langchain", "ai-agents", "llm", "python", "workshop"]
+---
+
+*This is a workshop, not a story. Each lab has a goal, code you can run, the
+production lessons behind it, and an exercise. Names from the analytics system are
+generalized and its code is simplified; the bugs and fixes are real. The code samples
+were run against `langgraph 1.3` and `langchain 1.7`.*
+
+## Context
+
+I have built two LLM systems on top of LangGraph and LangChain:
+
+- **An alert analyst** for a logistics analytics product. When a monitored metric
+  (failed deliveries, shipments with issues, transit time, ...) breaches its threshold,
+  the system explains the likely root cause. On a daily and a weekly schedule it also
+  writes insights per metric for each customer, then condenses them into a top-five
+  summary.
+- **Codlis**, a research project that answers questions about a GitHub repository.
+  Given a repository URL and a question such as "how does a request reach the
+  database?", five stages build a knowledge graph of the code, explore it, and return
+  an answer with a clickable Mermaid diagram.
+
+The two systems have little in common at the business level, but they hit the same
+engineering problems: when to let the model decide and when not to, how to shape tools,
+how to keep state sane, how to stop loops, how to test something non-deterministic, and
+how to keep the bill reasonable.
+
+This workshop turns those lessons into a technical guideline you can apply from your
+first graph onward.
+
+### What you will build
+
+| Lab | You build | Pattern |
+|-----|-----------|---------|
+| 0 | A decision for every step: workflow or agent | Design |
+| 1 | An alert root-cause workflow with parallel data fetching | Prompt chaining |
+| 2 | The same feature as a ReAct agent you own, then with `create_agent` | Agent |
+| 3 | Tools with injected context, path guards and actionable errors | Tool design |
+| 4 | A multi-stage pipeline of subgraphs with private state | Composition |
+| 5 | One insight per metric, then one summary | Map-reduce |
+| 6 | Prompts that hold up in production | Context engineering |
+| 7 | A bounded generate, validate and repair loop | Evaluator-optimizer |
+| 8 | Retries, budgets and failure types | Reliability |
+| 9 | Tracing, progress streaming and run metadata | Observability |
+| 10 | Unit tests, graph tests with a fake model, trajectory evals | Testing |
+| 11 | Model routing, answer caching and skip rules | Cost |
+| 12 | The checklist | Guideline |
+
+### Prerequisites
+
+- Python 3.11+, comfortable with Pydantic and type hints.
+- A model provider key (any provider supported by LangChain). The exercises also run
+  with the fake model from Lab 10, so you can do most of the workshop offline.
+- Optional: a LangSmith key for tracing.
+
+```bash
+uv init agent-workshop && cd agent-workshop
+uv add langgraph langchain langchain-anthropic pydantic
+uv add --dev pytest agentevals
+
+export ANTHROPIC_API_KEY=...
+export LANGSMITH_TRACING=true        # optional
+export LANGSMITH_API_KEY=...         # optional
+```
+
+## Terminology
+
+| Term | Meaning in this workshop |
+|------|--------------------------|
+| **Workflow** | LLM calls and tools orchestrated through code paths you wrote in advance. |
+| **Agent** | A loop in which the model decides which tool to call next and when to stop. |
+| **State** | The typed object that flows through the graph. Nodes read it and return partial updates. |
+| **Node** | A function (or a compiled graph) that takes state and returns an update. |
+| **Edge** | A connection between nodes. Static edges always fire; conditional edges choose at runtime. |
+| **Reducer** | A function that merges updates to the same state key, for example appending messages. |
+| **Super-step** | One "tick" of the graph. All nodes scheduled in the same tick run in parallel. |
+| **Command** | A node return value that both updates state and says where to go next. |
+| **Send** | A way to start the same node many times with different inputs (map-reduce). |
+| **Subgraph** | A compiled graph used as a node of another graph. |
+| **Runtime context** | Run-scoped dependencies (model name, tenant id, repo path) passed at invoke time, not stored in state. |
+| **Checkpointer** | Persists state after each super-step so a run can resume, pause for a human, or be replayed. |
+| **Middleware** | LangChain v1 hooks around the model and tool calls of `create_agent` (limits, fallbacks, summarization, approvals). |
+
+## The two systems at a glance
+
+### System A: the alert analyst
+
+Alerts are evaluated on a schedule. When one breaches, a root-cause analysis (RCA) runs.
+Separately, a scheduled job generates insights for every active metric of a customer
+and then summarizes them.
+
+```mermaid
+flowchart LR
+    S["schedule fires for one customer"] --> I["init scheduled run (skip if it exists)"]
+    I --> F["filter active metrics"]
+    F --> G1["generate insight: metric 1 (agent)"]
+    F --> G2["generate insight: metric 2 (agent)"]
+    F --> G3["generate insight: metric N (agent)"]
+    G1 --> C["collect"]
+    G2 --> C
+    G3 --> C
+    C --> SUM["summarize into top 5 (one structured LLM call)"]
+    SUM --> DB["persist in one transaction"]
+```
+
+The fan-out across metrics lives in the job orchestrator (Dagster). LangGraph lives
+*inside* each "generate insight" step: a ReAct agent with a pivot-table tool and a
+public-holiday tool.
+
+The RCA feature went through two generations, and that evolution is the backbone of
+Labs 1 and 2:
+
+```mermaid
+flowchart TB
+    subgraph V1["Generation 1: workflow"]
+        direction LR
+        a1["last 30 evaluations"] --> a2["shipment filters"] --> a3["issue breakdown"] --> a4["one prompt, JSON parsed by hand"]
+    end
+    subgraph V2["Generation 2: agent"]
+        direction LR
+        b1["reason"] -->|tool calls| b2["tools: history, holidays, issue breakdown, pivot tables"]
+        b2 --> b1
+        b1 -->|no more calls| b3["format into schema"]
+    end
+    V1 --> V2
+```
+
+### System B: Codlis
+
+```mermaid
+flowchart LR
+    Q["question + repo URL"] --> SC["Scanner: parse code into a graph"]
+    SC --> AN["Analyzer: summarize and tag every entity"]
+    AN --> AR["Architect: ReAct over 18 graph tools"]
+    AR --> IL["Illustrator: draw a Mermaid diagram"]
+    IL --> PR["Proofreader: fix syntax, add permalinks"]
+    PR --> R["answer + diagram"]
+```
+
+Each stage is its own compiled LangGraph graph with its own state. The parent graph is a
+straight line. Scanner and Analyzer are deterministic or batch-LLM workflows; only the
+Architect is a real agent; the Proofreader contains a repair loop.
+
+---
+
+## Lab 0: Choose the shape before writing code
+
+**Goal:** decide, step by step, how much freedom the model gets.
+
+Anthropic's [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents)
+draws the line we use everywhere: in a **workflow**, code decides the path; in an
+**agent**, the model decides the path. Between the two ends sit a handful of reusable
+patterns:
+
+| Pattern | Who decides the path | Where we used it |
+|---------|----------------------|------------------|
+| Prompt chaining | Code: fixed sequence of steps | RCA generation 1; Codlis's five stages |
+| Routing | A classifier picks a branch | "Is this question already answered?" gate in Codlis |
+| Parallelization | Code fans out, code aggregates | One insight per metric, then a summary |
+| Orchestrator-workers | A model splits the work at runtime | Not needed yet |
+| Evaluator-optimizer | A checker loops with a generator | Mermaid diagram repair |
+| Autonomous agent | The model picks every tool call | RCA generation 2, insights, the Architect |
+
+### The decision questions
+
+Ask these for every step, not once for the whole system:
+
+1. **Do you know up front which data the step needs?** Generation 1 of the RCA always
+   fetched the same three things. That stopped being true when different metrics needed
+   different breakdowns (by carrier, by destination, by notification channel), and when
+   public holidays mattered only for alerts filtered by destination country.
+2. **Can you enumerate the branches?** If you can write the `if` statements, write them.
+3. **What is the cost and latency budget?** An agent makes several model calls. A daily
+   job for every customer and every metric multiplies that.
+4. **Who needs to audit the result?** Fixed paths are easier to explain to a customer
+   and to debug at 2 a.m.
+
+> **Rule of thumb:** start at the deterministic end and move toward an agent only when
+> you can name what the workflow cannot do. "It might be smarter" is not a reason.
+
+### Exercise 0
+
+Take a feature you want to build and list its steps. Mark each step as *code*,
+*single LLM call*, *bounded loop* or *agent*, and write one sentence per agent step
+explaining why a workflow would not work.
+
+---
+
+## Lab 1: A deterministic workflow
+
+**Goal:** gather evidence in code, reason with one LLM call, and return a typed result.
+
+This is generation 1 of the RCA, rebuilt with today's best practices.
+
+```python
+from datetime import date
+
+from langchain_core.language_models import BaseChatModel
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
+
+
+# 1. State = Input + Evidence + Output, composed from small schemas
+class AlertInput(BaseModel):
+    alert_id: int
+    metric_name: str
+    threshold: float
+    observed_value: float
+    evaluation_date: date  # pre-computed by the caller, never by the LLM
+
+
+class Evidence(BaseModel):
+    history: list[dict] | None = None
+    issue_breakdown: list[dict] | None = None
+
+
+class RCA(BaseModel):
+    """Root cause of a breached alert."""
+
+    summary: str = Field(description="One sentence with the key number in it")
+    details: list[str] = Field(description="3-8 evidence-backed observations")
+
+
+class Trace(BaseModel):
+    rca: RCA | None = None
+    prompt: str | None = None  # keep what you sent: you will need it in a post-mortem
+
+
+class RCAState(AlertInput, Evidence, Trace):
+    pass
+
+
+# 2. Data nodes are plain functions: no LLM, easy to unit-test
+def fetch_history(state: RCAState) -> dict:
+    return {"history": history_repo.last_evaluations(state.alert_id, limit=30)}
+
+
+def fetch_issue_breakdown(state: RCAState) -> dict:
+    return {"issue_breakdown": issues_repo.breakdown(state.alert_id)}
+
+
+PROMPT = """You are a logistics analyst. Explain why this alert breached.
+Alert: {alert}
+History (newest first): {history}
+Issue breakdown: {issues}
+If the evidence is not enough, say the root cause is undetermined and list the data you would need."""
+
+
+def make_analyze_node(llm: BaseChatModel):
+    structured_llm = llm.with_structured_output(RCA)
+
+    def analyze(state: RCAState) -> dict:
+        prompt = PROMPT.format(
+            alert=state.model_dump_json(include=set(AlertInput.model_fields)),
+            history=state.history,
+            issues=state.issue_breakdown,
+        )
+        return {"rca": structured_llm.invoke(prompt), "prompt": prompt}
+
+    return analyze
+
+
+def build_rca_workflow(llm: BaseChatModel):
+    builder = StateGraph(RCAState)
+    builder.add_node("fetch_history", fetch_history)
+    builder.add_node("fetch_issue_breakdown", fetch_issue_breakdown)
+    builder.add_node("analyze", make_analyze_node(llm))
+
+    builder.add_edge(START, "fetch_history")          # independent fetches fan out ...
+    builder.add_edge(START, "fetch_issue_breakdown")
+    builder.add_edge(["fetch_history", "fetch_issue_breakdown"], "analyze")  # ... and join
+    builder.add_edge("analyze", END)
+    return builder.compile()
+```
+
+### What to notice
+
+**State composed from small schemas.** Splitting `Input`, `Evidence` and `Trace` makes
+it obvious which fields the caller must provide, which ones nodes fill in, and what
+comes out. The original system went one step further with a `SingleToolNode` adapter
+that turned any LangChain `@tool` into a node by building the tool arguments from
+same-named state fields. It is elegant, but it couples field names across files (the
+schema carried a comment that tool arguments *must* be declared on the state). Explicit
+node functions are a few more lines and much easier to change.
+
+**Independent fetches run in parallel.** Generation 1 chained its three data fetches one
+after another for no reason. Two edges from `START` put both fetches in the same
+super-step, and `add_edge([a, b], c)` waits for both before `analyze` runs.
+
+**Structured output, not "please answer in JSON".** Generation 1 asked for JSON in the
+prompt and parsed it with `model_validate_json`. When the model added a sentence before
+the JSON, parsing failed and the RCA silently became `None`. `with_structured_output`
+uses the provider's tool calling or JSON mode, so the schema is enforced by the API.
+
+**Keep the prompt you sent.** Both generations stored the exact prompt and raw response
+next to the result. Every "why did it say that?" conversation starts there.
+
+**Compile once.** The original workflow factory was wrapped in `functools.cache`:
+compiling validates the graph, and there is no reason to do it per request.
+
+### Production notes
+
+- The analyze node is the only non-deterministic part, so it is the only part that
+  needs an LLM in tests. Everything else is a unit test.
+- A workflow like this is the right answer surprisingly often. Our insight summary is
+  still a single structured call over the run's insights, with no agent at all.
+
+### Exercise 1
+
+Add a third evidence node, `fetch_public_holidays`, that runs only when the alert is
+filtered by destination country. Use a conditional edge from `START`, and make sure
+`analyze` still waits for whatever ran.
+
+---
+
+## Lab 2: From workflow to agent
+
+**Goal:** build a ReAct agent you fully control, then compare it with LangChain v1's
+`create_agent`.
+
+Generation 2 of the RCA needed to pick its own evidence: query pivot tables for the
+breached metric, check holidays only when relevant, and look at alert history only
+when the breach pattern mattered. That is a decision the model makes per alert, so it
+became an agent.
+
+```mermaid
+flowchart LR
+    start(["start"]) --> reason["reason: model with tools bound"]
+    reason -->|has tool calls| act["act: ToolNode"]
+    act --> reason
+    reason -->|no tool calls| fmt["format: structured output"]
+    fmt --> done(["end"])
+```
+
+```python
+from typing import Annotated, Literal
+
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+from langgraph.types import Command, RetryPolicy
+from pydantic import BaseModel
+
+
+class Nodes:
+    REASON = "reason"
+    ACT = "act"
+    FORMAT = "format"
+
+
+class AgentState(BaseModel):
+    messages: Annotated[list[AnyMessage], add_messages]
+    result: BaseModel | None = None
+
+
+def make_reason_node(llm, tools):
+    llm_with_tools = llm.bind_tools(tools)
+
+    def reason(state: AgentState) -> Command[Literal["act", "format"]]:
+        ai_message = llm_with_tools.invoke(state.messages)
+        next_node = Nodes.ACT if ai_message.tool_calls else Nodes.FORMAT
+        return Command(goto=next_node, update={"messages": [ai_message]})
+
+    return reason
+
+
+def make_format_node(llm, schema: type[BaseModel]):
+    structured_llm = llm.with_structured_output(schema)
+
+    def format_result(state: AgentState) -> dict:
+        last_answer = next(m for m in reversed(state.messages) if isinstance(m, AIMessage))
+        return {"result": structured_llm.invoke(last_answer.content)}
+
+    return format_result
+
+
+def build_react_agent(llm, tools, schema, *, formatter_llm=None):
+    builder = StateGraph(AgentState)
+    builder.add_node(
+        Nodes.REASON,
+        make_reason_node(llm, tools),
+        retry_policy=RetryPolicy(max_attempts=3),  # transient provider errors
+    )
+    builder.add_node(Nodes.ACT, ToolNode(tools))
+    builder.add_node(Nodes.FORMAT, make_format_node(formatter_llm or llm, schema))
+    builder.add_edge(START, Nodes.REASON)
+    builder.add_edge(Nodes.ACT, Nodes.REASON)  # tool results always go back to reasoning
+    builder.add_edge(Nodes.FORMAT, END)
+    return builder.compile()
+
+
+def run_agent(graph, system_prompt: str, task: str, *, tags=None, metadata=None, max_steps=25):
+    final = graph.invoke(
+        {"messages": [SystemMessage(system_prompt), HumanMessage(task)]},
+        config={"recursion_limit": max_steps, "tags": tags or [], "metadata": metadata or {}},
+    )
+    return final["result"]
+```
+
+### Design decisions, one by one
+
+**`add_messages` instead of `operator.add`.** Both of our systems used `operator.add`
+for the message list. It works, but `add_messages` also de-duplicates by message id,
+lets a node replace or delete a message, and accepts plain dicts. It is the reducer
+LangGraph's own prebuilt agents use.
+
+**`Command` with a typed `Literal`.** Returning `Command(goto=..., update=...)` keeps the
+routing decision next to the model call that produced it. The `Literal["act", "format"]`
+return type is how LangGraph learns the possible edges for drawing and validation.
+
+**A separate formatting node.** The reasoning model works freely with tools and writes
+a prose conclusion; a second call turns that conclusion into the schema. We chose this
+two-phase design for three reasons:
+
+1. Some providers handle "call tools" and "answer in this schema" poorly in the same
+   request.
+2. The formatter can be a cheaper model. Codlis's Architect reasons with the model the
+   user picked but formats with the default cheap model.
+3. The same agent can be reused with different output schemas. Our playground endpoint
+   swaps the schema for a raw-text one.
+
+The trade-off is that the formatter only sees the last AI message, so the system prompt
+must tell the model to put *every* conclusion in its final answer.
+
+> **Production lesson: size `max_tokens` for the formatter.** Weekly insights for our
+> most complex metrics started failing silently. The formatter's output exceeded the
+> 4,096-token limit, the JSON was cut off mid-object, Pydantic validation failed, and
+> the job recorded a failure without an obvious error. Doubling the limit fixed it.
+> Watch for validation errors on structured output: they are often truncation.
+
+**Wrap the agent in a builder.** In the analytics service, one `ReActAgentBuilder`
+serves the RCA, daily insights, weekly insights, and a prompt playground:
+
+```python
+agent = (
+    ReActAgentBuilder()
+    .with_output_schema(RCA)        # required: build() raises without it
+    .with_instruction(SYSTEM_PROMPT)  # required: the agent's identity
+    .with_tools(tools)              # optional: sensible defaults
+    .with_llm(llm)                  # optional: defaults to the configured model
+    .build()
+)
+result = agent.execute(user_prompt, execution_config)
+```
+
+It gives every feature the same graph, the same defaults and the same tracing, and it
+fails at build time, not at 3 a.m., when someone forgets the output schema.
+
+**Set `recursion_limit` explicitly.** The default has changed across LangGraph versions,
+from 25 in older releases to a much higher limit in current ones. Never depend on it. Codlis
+raised its limit from 50 to 100 after the exploratory Architect started hitting it.
+That works, but the better fix is a budget the agent knows about
+(see Lab 8), so it wraps up instead of crashing with `GraphRecursionError`.
+
+### The same agent with `create_agent`
+
+LangGraph v1 deprecated `langgraph.prebuilt.create_react_agent` in favor of
+`langchain.agents.create_agent`, which adds middleware and first-class structured
+output:
+
+```python
+from langchain.agents import create_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
+from langchain.agents.structured_output import ToolStrategy
+
+agent = create_agent(
+    model="anthropic:claude-sonnet-5-6",
+    tools=[get_last_evaluations, get_public_holidays, get_pivot_tables],
+    system_prompt=SYSTEM_PROMPT,
+    response_format=ToolStrategy(RCA),
+    middleware=[
+        ModelCallLimitMiddleware(run_limit=12, exit_behavior="end"),
+        ToolCallLimitMiddleware(tool_name="get_pivot_tables", run_limit=3),
+    ],
+)
+result = agent.invoke({"messages": [{"role": "user", "content": alert_json}]})
+rca = result["structured_response"]
+```
+
+How our hand-rolled pieces map to v1 built-ins:
+
+| What we built by hand | v1 equivalent |
+|-----------------------|---------------|
+| Reason / act / format graph | `create_agent` |
+| Formatting node | `response_format=ToolStrategy(...)` or `ProviderStrategy(...)` |
+| Retry on invalid structured output | `ToolStrategy(handle_errors=...)` |
+| `recursion_limit` as a cost cap | `ModelCallLimitMiddleware`, `ToolCallLimitMiddleware` |
+| Trying another model on failure | `ModelFallbackMiddleware` |
+| Trimming long histories | `SummarizationMiddleware` |
+| Approval before risky tool calls | `HumanInTheLoopMiddleware` (needs a checkpointer) |
+
+**When to keep your own graph:** when the loop is not a plain ReAct loop (a repair
+loop, a planner, a human checkpoint in the middle), when you need node-level retry and
+caching policies, or when the agent is one node inside a larger graph with its own
+state. When to use `create_agent`: everything else. Our builder predates v1; we would
+build on `create_agent` today.
+
+### Exercise 2
+
+1. Run the hand-rolled agent with `max_steps=6` and a model that always asks for a tool.
+   Catch `GraphRecursionError` and return a typed failure instead of crashing.
+2. Rebuild it with `create_agent` and `ModelCallLimitMiddleware(run_limit=3)`. Compare
+   what the caller receives when the limit is hit.
+
+---
+
+## Lab 3: Tools are the agent's user interface
+
+**Goal:** design tools that the model calls correctly and that cannot hurt you when
+it calls them wrongly.
+
+The model never sees your code. It sees a name, a description, an argument schema and
+whatever the tool returns. Treat all four as a product surface.
+
+### 3.1 Inject what the model must not choose
+
+The tenant id, the timezone and the repository root are facts about the run, not
+choices for the model. LangChain v1 injects them through `ToolRuntime`, and the
+parameter never appears in the schema the model sees:
+
+```python
+from dataclasses import dataclass
+
+from langchain.tools import ToolRuntime, tool
+from pydantic import BaseModel
+
+
+@dataclass
+class RunContext:
+    organization_id: int  # chosen by your code, never by the model
+    repo_root: str
+
+
+class PivotTable(BaseModel):
+    dimension: str
+    rows: list[dict]
+
+
+class PivotTablesOutput(BaseModel):
+    metric: str
+    metric_description: str
+    column_descriptions: dict[str, str]
+    tables: list[PivotTable]
+
+
+@tool
+def get_pivot_tables(metric: str, evaluation_date: str, runtime: ToolRuntime[RunContext]) -> PivotTablesOutput | str:
+    """Return pre-aggregated comparison tables for one metric around one evaluation day.
+
+    Each table breaks the metric down by a dimension (carrier, destination country, ...)
+    with columns current_day, same_day_last_week, last_7_days and previous_7_days.
+    Use it to find WHICH segment moved. Returns "No data available" when the metric
+    has no rows for that day.
+    """
+    org_id = runtime.context.organization_id  # injected, invisible to the model
+    ...
+```
+
+The model sees only `metric` and `evaluation_date`. In our older code the same idea was
+a `metadata` field set when the tool was constructed (`GetPivotTablesTool(metadata={"timezone": tz})`),
+and the RCA tools still asked the model to pass `organization_id`. That works until the
+model copies the wrong number from the prompt. Make it impossible instead of unlikely.
+
+### 3.2 Return analysis-ready data, not raw rows
+
+Our pivot-table tool does not return the warehouse rows. It returns a handful of small
+tables, already pivoted with Polars, comparing the evaluation day against the previous
+day, the same day last week, and the last 7 days against the 7 days before. It also
+attaches a description of the metric and of every column to the output. The model spends
+its tokens on interpretation instead of arithmetic, and the output stays a few
+kilobytes even for large customers.
+
+The daily and weekly variants are subclasses that differ only in data, not code:
+
+```python
+class GetDailyPivotTablesTool(GetPivotTablesTool):
+    name: str = "get_daily_pivot_tables"
+    break_down_ranges = ("previous_day", "day_last_week", "7_days")
+    lookback_days: ClassVar[int] = 28
+
+
+class GetWeeklyPivotTablesTool(GetPivotTablesTool):
+    name: str = "get_weekly_pivot_tables"
+    break_down_ranges = ("7_days", "28_days")
+    lookback_days: ClassVar[int] = 56
+```
+
+Codlis does the same for code exploration: `get_function_context` returns the parent
+file, sibling functions, callers and callees, *with their summaries*, in one call. Its
+system prompt then pushes a "summary first" strategy: navigate with summaries and tags,
+and read full source only when the implementation itself matters. Composite tools like
+these cut the number of round trips, and every round trip re-sends the whole
+conversation.
+
+### 3.3 The description is a prompt
+
+Write it for a capable colleague who has never seen your system: what the tool does,
+when to use it, and when not to. Our holiday tool's description says it only applies
+when the alert is filtered by destination country, so the model does not have to guess.
+Keep outputs bounded and say so: Codlis's tag search takes `max_results` and returns
+`total_results` and `truncated`, so the model knows when it is seeing a partial
+answer.
+
+### 3.4 Enforce limits in code, not in the prompt
+
+The RCA agent's pivot tool supports transit time only for one specific pair of
+milestones. Instead of explaining that in the prompt and hoping, a subclass checks it
+and returns "No data available" for unsupported cases. The model handles "no data"
+gracefully; it does not handle being lied to by its own tool.
+
+### 3.5 Errors are data the model can act on
+
+Separate two kinds of failure:
+
+- **Recoverable by the model** (bad path, unknown entity, invalid argument): return a
+  structured error with a hint, so the next model turn can fix the call.
+- **Not recoverable by the model** (database down, credentials expired): raise, so
+  retries, alerts and failure statuses fire.
+
+```python
+class ToolError(BaseModel):
+    error: str
+    hint: str
+
+
+@tool
+def read_file(path: str, runtime: ToolRuntime[RunContext]) -> str | ToolError:
+    """Read a source file of the repository under analysis. `path` is relative to the repo root."""
+    resolved = resolve_inside(runtime.context.repo_root, path)
+    if resolved is None:
+        return ToolError(error=f"{path} is outside the repository", hint="Use a path relative to the repository root.")
+    if not resolved.is_file():
+        return ToolError(error=f"{path} does not exist", hint="Call search_file_by_name first to get a valid path.")
+    return resolved.read_text()[:20_000]
+```
+
+Know your framework's defaults here. In current LangGraph, `ToolNode` converts only
+argument-validation errors into a tool message and re-raises everything else. LangChain's
+`handle_tool_error=True` on a tool only catches `ToolException`. Both of our base tool
+classes set `handle_tool_error=True` and then re-raise every other exception after
+logging, so one flaky query fails the whole agent run. That can be the right call, as
+long as you choose it on purpose.
+
+### 3.6 Guardrails belong in code
+
+Codlis's follow-up agent once wandered into other repositories on the same disk. The
+fix had two parts: a system message ("ONLY PERFORM TOOLS WITHIN THIS DIRECTORY") and a
+path validator in the base tool. Only the second part is a guardrail. While preparing
+this workshop I found two holes in it, and both are common:
+
+1. **It was keyed on argument names.** The validator checked `file_path` and
+   `folder_path`, but the file-reading tool's argument was called `path`, so it was
+   never validated. Apply the check to every path-typed argument (or use a dedicated
+   type), not to the names you remember today.
+2. **It used `str.startswith`.** `/repos/acme-evil` starts with `/repos/acme`. Resolve
+   the path and compare path components instead:
+
+```python
+from pathlib import Path
+
+
+def resolve_inside(root: str, candidate: str) -> Path | None:
+    root_path = Path(root).resolve()
+    path = (root_path / candidate).resolve()  # handles "../", absolute paths and symlinks
+    return path if path.is_relative_to(root_path) else None
+
+
+def test_path_guard(tmp_path):
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo-evil").mkdir()
+    root = str(tmp_path / "repo")
+    assert str(tmp_path / "repo-evil").startswith(root)           # the naive check is fooled
+    assert resolve_inside(root, "../repo-evil/secret.txt") is None
+    assert resolve_inside(root, "/etc/passwd") is None
+    assert resolve_inside(root, "src/app.py") is not None
+```
+
+### 3.7 Keep the toolbox small and consistently named
+
+The Architect has 18 tools, grouped into families: `search_*_by_name`,
+`search_by_tags`, `get_*_children`, `get_*_context`, `read_*_content`. Consistent
+prefixes help the model pick the right family before the right member. If an agent
+needs many more tools than that, split it into stages or sub-agents.
+
+### 3.8 Make every tool mockable
+
+Our base tool accepts a `mocked_tool_result`. If it is set, the tool returns it without
+touching the database. That single field powers the prompt playground in Lab 10 and
+makes agent tests deterministic.
+
+### Exercise 3
+
+1. Port one of your existing tools to `ToolRuntime` so that no tenant identifier
+   appears in its schema. Assert it with
+   `tool.tool_call_schema.model_json_schema()["properties"]`.
+2. Write a test that tries `../`, an absolute path and a sibling directory with a
+   shared prefix against your file tool.
+
+---
+
+## Lab 4: State and graph design
+
+**Goal:** compose stages into a pipeline without leaking state, and avoid the graph
+semantics that bite.
+
+### 4.1 One stage, one subgraph, one private state
+
+In Codlis every stage is a compiled graph with its own state model. The parent state
+holds only the hand-off contract between stages; the Architect's message history, tool
+results and counters never leave the Architect.
+
+```python
+from dataclasses import dataclass
+
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+from pydantic import BaseModel
+
+
+@dataclass
+class PipelineContext:
+    repo_path: str
+    reasoning_model: str
+    cheap_model: str
+
+
+class PipelineState(BaseModel):  # the hand-off contract between stages
+    question: str
+    answer: str | None = None
+    diagram: str | None = None
+
+
+class ArchitectState(BaseModel):  # a stage's private working memory
+    question: str
+    scratchpad: list[str] = []
+    answer: str | None = None
+
+
+def explore(state: ArchitectState, runtime: Runtime[PipelineContext]) -> dict:
+    get_stream_writer()({"stage": "architect", "message": f"exploring {runtime.context.repo_path}"})
+    return {"scratchpad": ["looked at the folder tree"], "answer": "..."}
+
+
+architect_builder = StateGraph(ArchitectState, context_schema=PipelineContext)
+architect_builder.add_node("explore", explore)
+architect_builder.add_edge(START, "explore")
+architect_builder.add_edge("explore", END)
+architect = architect_builder.compile()
+
+builder = StateGraph(PipelineState, context_schema=PipelineContext)
+builder.add_node("architect", architect)  # a compiled graph is a node
+builder.add_node("illustrator", illustrate)
+builder.add_edge(START, "architect")
+builder.add_edge("architect", "illustrator")
+builder.add_edge("illustrator", END)
+pipeline = builder.compile()
+
+result = pipeline.invoke(
+    {"question": "How does auth work?"},
+    context=PipelineContext(repo_path="/repos/acme", reasoning_model="strong", cheap_model="cheap"),
+)
+assert "scratchpad" not in result  # private state stayed private
+```
+
+When a subgraph is added directly as a node, the keys it shares with the parent flow
+in and out, and the rest stays inside. This is how a stage can carry a long message
+history without bloating everything downstream.
+
+### 4.2 Run-scoped dependencies go in the runtime context
+
+Codlis put the model name in state and kept a process-wide singleton repository
+factory keyed by repository path, which picked an in-memory implementation when it
+detected pytest in `sys.argv`. It works, but it hides dependencies and mixes test logic
+into production code. `context_schema` plus `Runtime` (and `ToolRuntime` for tools)
+pass those dependencies explicitly per run. Tests then simply pass a different context.
+
+### 4.3 Pydantic or TypedDict state
+
+| | Pydantic `BaseModel` | `TypedDict` |
+|---|---|---|
+| Input validation | Yes, on graph input | No |
+| Attribute access in nodes | `state.field` | `state["field"]` |
+| Defaults | Yes | No |
+| Overhead | Validation on every read | None |
+
+Both of our systems use Pydantic for clarity. Two gotchas:
+
+- Nodes return **partial dicts**, never a whole new state object.
+- `invoke()` returns a dict of the channels that were *written*. A field whose default
+  was never written by any node is missing from the output, so use `.get()` when reading
+  optional results.
+
+### 4.4 Parallel writes need reducers
+
+If two branches in the same super-step write the same key without a reducer, LangGraph
+raises `InvalidUpdateError`. Lists that several branches append to need
+`Annotated[list[T], operator.add]` (or `add_messages` for messages).
+
+### 4.5 Edges are not "then"
+
+This is the subtlest bug class in LangGraph. Codlis's Analyzer had:
+
+```python
+workflow.add_edge(Nodes.ANALYZE_FUNC, Nodes.EXTRACT_CLASS_DOCS)
+workflow.add_edge(Nodes.ANALYZE_FUNC, Nodes.ANALYZE_CLASS)
+workflow.add_edge(Nodes.ANALYZE_CLASS, Nodes.ANALYZE_FILE)
+```
+
+It reads like "after functions, extract class docs, then analyze classes". In fact, two
+edges out of one node mean **both targets run in the same super-step, in parallel**:
+
+```text
+{'analyze_func': ...}
+{'analyze_class': ...}        # same super-step as extract_class_docs
+{'extract_class_docs': ...}
+{'analyze_file': ...}
+```
+
+The doc extractor fills in class summaries from docstrings for free; the class analyzer
+pays an LLM to summarize every class *without* a summary. Running them in parallel
+means paying for summaries that a docstring would have provided. The fix is one line
+(`EXTRACT_CLASS_DOCS → ANALYZE_CLASS`), but you only find it by looking at the
+rendered graph or the stream:
+
+```python
+print(graph.get_graph().draw_mermaid())  # paste it into the pull request
+```
+
+A related trap: a node that returns `Command(goto="b")` *and* has a static edge to `c`
+runs **both** `b` and `c`. Pick one routing style per node.
+
+### 4.6 Short-circuit nodes make stages idempotent
+
+Both the Scanner and the Analyzer start with a `check_data` node that jumps straight to
+`END` when the work is already done:
+
+```python
+def check_data(state: ScannerState) -> Command:
+    if graph_already_built(state.repo_path):
+        return Command(goto=END)
+    return Command(goto=Nodes.SCAN_REPO)
+```
+
+That turns the slowest stage into a no-op for the second question about the same
+repository. Make the check precise: ours treats "more than 100 functions in the graph"
+as "already scanned", which is wrong for small repositories and for new commits. Key
+the cache by repository *and commit hash*.
+
+### 4.7 Name nodes once
+
+Keep node names in a `Nodes` class per graph (both codebases do). Routing functions,
+`Command(goto=...)`, progress mapping and tests all refer to the same constants.
+
+### Exercise 4
+
+Render the graph of something you have built with `draw_mermaid()`. For every node with
+two or more outgoing static edges, write down whether the targets may run in parallel.
+Fix the ones that must not.
+
+---
+
+## Lab 5: Fan-out at scale
+
+**Goal:** process N items in parallel, combine the results, and decide where the fan-out
+should live.
+
+### 5.1 Map-reduce with `Send`
+
+```mermaid
+flowchart LR
+    start(["start"]) -->|"Send per metric"| g1["generate_insight"]
+    start -->|"Send per metric"| g2["generate_insight"]
+    start -->|"Send per metric"| g3["generate_insight"]
+    g1 --> s["summarize"]
+    g2 --> s
+    g3 --> s
+    s --> done(["end"])
+```
+
+```python
+import operator
+from typing import Annotated, TypedDict
+
+from langgraph.cache.memory import InMemoryCache
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import CachePolicy, RetryPolicy, Send
+
+
+class Insight(TypedDict):
+    metric_id: int
+    summary: str
+
+
+class OrgState(TypedDict):
+    organization_id: int
+    metric_ids: list[int]
+    insights: Annotated[list[Insight], operator.add]  # reducer merges parallel writes
+    summary: str | None
+
+
+class MetricTask(TypedDict):  # what one "map" worker receives
+    organization_id: int
+    metric_id: int
+
+
+def fan_out(state: OrgState) -> list[Send]:
+    return [
+        Send("generate_insight", MetricTask(organization_id=state["organization_id"], metric_id=m))
+        for m in state["metric_ids"]
+    ]
+
+
+def generate_insight(task: MetricTask) -> dict:
+    if not has_data(task["organization_id"], task["metric_id"]):
+        return {"insights": []}  # pre-flight check: no data, no LLM call
+    return {"insights": [run_insight_agent(task)]}
+
+
+def summarize(state: OrgState) -> dict:
+    return {"summary": summarize_insights(state["insights"]) if state["insights"] else None}
+
+
+builder = StateGraph(OrgState)
+builder.add_node(
+    "generate_insight",
+    generate_insight,
+    retry_policy=RetryPolicy(max_attempts=3, initial_interval=2.0, backoff_factor=2.0, jitter=True),
+    cache_policy=CachePolicy(ttl=3600),  # same input -> reuse the result for an hour
+)
+builder.add_node("summarize", summarize)
+builder.add_conditional_edges(START, fan_out, ["generate_insight"])
+builder.add_edge("generate_insight", "summarize")  # runs once, after every worker
+builder.add_edge("summarize", END)
+graph = builder.compile(cache=InMemoryCache())
+
+graph.invoke(
+    {"organization_id": 42, "metric_ids": [1, 2, 3], "insights": [], "summary": None},
+    config={"max_concurrency": 4},  # stay under the provider's rate limit
+)
+```
+
+- Each worker receives only its `MetricTask`, not the whole state.
+- The reducer on `insights` merges the parallel writes.
+- `max_concurrency` caps parallel workers: a burst of 30 parallel agent runs is a
+  throttling incident waiting to happen.
+- `RetryPolicy` with jitter retries one worker without re-running the others.
+- `CachePolicy` skips recomputation for identical inputs. Our original code used
+  `functools.cache` on the warehouse query for the same reason; it worked because each
+  scheduled run executes in a fresh process, and the comment above it said so.
+
+### 5.2 Where should the fan-out live?
+
+In the analytics service, the fan-out across metrics is **not** in LangGraph. It is a
+Dagster job: a dynamic output of active metrics, a `.map()` over a "generate insight"
+op, then `.collect()` into the summary op. LangGraph runs inside each op.
+
+| Put the fan-out in... | When |
+|-----------------------|------|
+| LangGraph `Send` | Items are part of one request, results are needed in the same response, and the run takes seconds to minutes. |
+| A job orchestrator (Dagster, Airflow, Celery canvas) | Items are independent units of business work, need their own retries, schedules, logs and dashboards, or the run can take hours. |
+
+Our rule: the orchestrator owns *business* units (one customer, one metric); LangGraph
+owns *reasoning* units (one alert, one question).
+
+### 5.3 Batching LLM calls inside a node
+
+Codlis's Analyzer summarizes thousands of functions. It batches them inside one node
+with `RunnableParallel`, built from a dictionary of lambdas, plus a helper that exists
+only "to avoid lambda closure issues", the classic late-binding trap. `Runnable.batch`
+does the same with less code:
+
+```python
+results = summarize_chain.batch(
+    entities,
+    config={"max_concurrency": 16},
+    return_exceptions=True,  # one bad file must not fail the batch
+)
+failures = [e for e, r in zip(entities, results) if isinstance(r, Exception)]
+```
+
+### 5.4 Hierarchical summarization
+
+Codlis summarizes a repository bottom-up, in dependency order: functions, then classes,
+then files, then folders. A parent is summarized from its children's summaries, never
+from raw code, so every call has a bounded input no matter how big the repository is.
+Three rules keep it affordable:
+
+1. **Use free information first.** Docstrings are extracted through the language server
+   before any LLM call.
+2. **Skip what does not need a model.** Functions of five lines or fewer store their own
+   code as the summary. Tests, documentation and images are filtered out.
+3. **Use a closed vocabulary.** Tags must come from a fixed taxonomy of 111 tags in 23
+   categories, which later makes `search_by_tags` reliable.
+
+### Exercise 5
+
+Add `max_concurrency` and a `RetryPolicy` to a fan-out you already run. Then make one
+worker raise on its first attempt only, and confirm that the other workers are not
+re-run.
+
+---
+
+## Lab 6: Prompt and context engineering
+
+**Goal:** write prompts that survive real data, model upgrades and colleagues editing
+them.
+
+### 6.1 Identity in the system prompt, task data in the human message
+
+Our builder separates `with_instruction(...)` (who the agent is, how it works, what it
+must never do) from `execute(prompt)` (this alert, this metric, this date). The system
+prompt is static per feature, so it diffs cleanly in code review and benefits from
+provider prompt caching. The human message carries only the task, serialized compactly
+with `model_dump_json(exclude_unset=True)` so that empty filters do not add noise.
+
+### 6.2 Compute, don't ask
+
+This was our most instructive bug. Daily insights are about *yesterday*. The prompt
+gave the model a `trigger_date`, while the pivot tool quietly subtracted one day in two
+different places before querying and bucketing the data. The model saw "May 3", the
+numbers were for May 2, and the insight confidently talked about May 3.
+
+The fix was not a better prompt. The service now computes `evaluation_date` once, in the
+customer's timezone, passes it explicitly to the prompt and to the tool, and the hidden
+offsets are gone:
+
+```python
+@cached_property
+def evaluation_date(self) -> datetime:
+    trigger = pendulum.instance(self.scheduled_execution_time).in_timezone(self.timezone)
+    return trigger.subtract(days=EVALUATION_OFFSET_DAYS)
+```
+
+Generalize it: date math, unit conversion, percentages and thresholds belong in code.
+The daily-insight prompt still asks the model to compute week-over-week changes and
+compare them with a 15% threshold. That is our next candidate to move into the tool's
+output as pre-computed columns.
+
+### 6.3 Give the model an honest way out
+
+Both RCA prompts say: if no clear root cause can be identified, say it is undetermined
+and list the data you would need. The insight prompt says: if all changes are
+insignificant, return an empty `insights` list. Make "nothing to report" a valid output,
+and make the schema allow it. Otherwise the model will invent something to report.
+
+### 6.4 Closed vocabularies, enforced twice
+
+The Analyzer prompt injects the full tag list from the enum, so it can never drift
+from the code. The schema, however, is `tags: list[str]`, so an invented tag is still
+accepted. Enforce the vocabulary in the type (a `Literal` or an `Enum`) or filter on the
+way out.
+
+### 6.5 Prompts drift away from code
+
+The Architect's system prompt is a carefully written 22 KB playbook: a search-first
+strategy for technical questions, top-down tree traversal for architectural ones, a
+decision table, efficiency tips. It is also out of date. While preparing this workshop
+I compared it with the code and found that it:
+
+- calls the taxonomy "148 tags" (there are 111);
+- recommends tags that do not exist (`cli`, `security`, `jwt`, `oauth`,
+  `abstract-class`, `interface-definition`), so those searches always come back empty;
+- lists a `read_folder_summary` tool that does not exist;
+- shows `get_function_context("auth/handler.py:authenticate", ...)`, while the real tool
+  takes `file_path` and `line_number`.
+
+Every one of these costs a wasted tool call per question. Two cheap defenses:
+
+```python
+import re
+
+QUESTION_TYPES = {"architecture", "flow", "structure", "setup", "operations"}  # backticked, but not tags
+
+
+def test_prompt_mentions_only_real_tools_and_tags():
+    tool_names = {t.name for t in init_tools("/tmp/repo")}
+    mentioned_tools = set(re.findall(r"`((?:search|get|read)_[a-z_]+)`", SYSTEM_PROMPT))
+    assert mentioned_tools <= tool_names, mentioned_tools - tool_names
+
+    # tags appear as quoted items in example lists, or as backticked words
+    list_items = {
+        tag
+        for literal in re.findall(r"\[([^\]]*)\]", SYSTEM_PROMPT)
+        for tag in re.findall(r'"([a-z][a-z-]*)"', literal)
+    }
+    backticked = set(re.findall(r"`([a-z]+(?:-[a-z]+)*)`", SYSTEM_PROMPT))
+    mentioned_tags = (list_items | backticked) - tool_names - QUESTION_TYPES
+    tag_names = set(CodeTag.get_tag_names())
+    assert mentioned_tags <= tag_names, mentioned_tags - tag_names
+```
+
+Run against the real prompt, this test reports exactly the missing tool and the six
+missing tags listed above. It is a heuristic tuned to how this prompt is written, and
+that is fine: its job is to fail loudly the next time the code and the prompt drift
+apart. Better still, generate those sections of the prompt from the registry, as the
+Analyzer already does for its tag list.
+
+### 6.6 Output hygiene rules
+
+Rules that saved us review cycles with product and customers:
+
+- "Do not mention tools, tables or dashboards by name; describe the evidence instead."
+- "Use measured language: *increased*, not *surged*."
+- "Never mention the internal significance threshold."
+- A short formatting contract for HTML output, enforced again in code (Lab 7).
+
+### 6.7 Keep prompts next to their node, as files
+
+Codlis keeps each node's system prompt in a `system_prompt.md` next to `node.py`. The
+analytics service keeps a `prompts/` package per feature with separate system and user
+prompts, one module per cadence. Either way: version-controlled, reviewable, and loaded
+at import time.
+
+### Exercise 6
+
+Find one place where your prompt asks the model to calculate something. Move the
+calculation into code, feed the result in, and compare ten outputs before and after.
+
+---
+
+## Lab 7: Structured output and post-processing
+
+**Goal:** get typed results, fix the model's output with code wherever possible, and
+bound any loop that remains.
+
+### 7.1 Schemas are prompts too
+
+Every `Field(description=...)` ends up in the schema the model reads. Write them as
+instructions: "A concise title summarizing the insight", "HTML-formatted analysis using
+`<p>`, `<ul>` and `<strong>` only". With `create_agent`, choose `ProviderStrategy` when
+the provider supports native structured output and `ToolStrategy` otherwise. Use
+`ToolStrategy(handle_errors=...)` to let the model retry after a validation error.
+
+### 7.2 A blank result is not a failure
+
+Codlis's formatting node returns `ArchitectResult.blank()` when parsing fails, and the
+downstream stages carry on with an empty answer. A blank default is convenient for
+initializing state, but a failure must be distinguishable from "the model said
+nothing". Return a typed failure (or raise) and decide at the edge what the user sees.
+
+### 7.3 Deterministic post-processing beats another LLM call
+
+The Proofreader converts every relative link the model wrote, such as
+`[parse_request](api/parser.py:45)`, and every Mermaid `click` directive, into a GitHub
+permalink pinned to the analyzed commit:
+
+```python
+github_blob_url = f"https://github.com/{owner}/{repo}/blob/{commit_hash}/{path}{line_suffix}"
+```
+
+It is a regex, not a prompt, so it is exact and fast, and the links never rot because they
+point at a commit, not a branch. Likewise, the analytics service passes every piece of
+LLM-generated HTML through a sanitizer before it reaches the database or an email.
+
+### 7.4 Bounded repair loops with a real validator
+
+Mermaid diagrams written by models often have syntax errors. Codlis validates them
+against a small Mermaid validation service and lets the model repair them. Today that
+is a ReAct loop: the model calls a `validate_mermaid_syntax` tool, and when it stops
+calling tools, the node takes the diagram from the *arguments of the last tool call*.
+Clever, but fragile: if the last validated diagram was invalid and the model gave up,
+the broken diagram ships, and nothing bounds the number of attempts except the
+recursion limit.
+
+When the check is deterministic, run it in code and loop explicitly:
+
+```mermaid
+flowchart LR
+    start(["start"]) --> draft["draft diagram"]
+    draft --> check["validate (code)"]
+    check -->|"valid or out of attempts"| done(["end"])
+    check -->|"invalid"| fix["repair with the error message"]
+    fix --> check
+```
+
+```python
+from typing import Literal
+
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel
+
+MAX_REPAIRS = 3
+
+
+class DiagramState(BaseModel):
+    explanation: str
+    diagram: str | None = None
+    error: str | None = None
+    attempts: int = 0
+    last_valid_diagram: str | None = None
+
+
+def build_diagram_graph(generate, repair, validate):
+    def draft(state: DiagramState) -> dict:
+        return {"diagram": generate(state.explanation)}
+
+    def check(state: DiagramState) -> dict:
+        error = validate(state.diagram)  # deterministic: code, not a tool the LLM may skip
+        if error is None:
+            return {"error": None, "last_valid_diagram": state.diagram}
+        return {"error": error}
+
+    def fix(state: DiagramState) -> dict:
+        return {"diagram": repair(state.diagram, state.error), "attempts": state.attempts + 1}
+
+    def route(state: DiagramState) -> Literal["fix", "__end__"]:
+        if state.error is None or state.attempts >= MAX_REPAIRS:
+            return END
+        return "fix"
+
+    builder = StateGraph(DiagramState)
+    builder.add_node("draft", draft)
+    builder.add_node("check", check)
+    builder.add_node("fix", fix)
+    builder.add_edge(START, "draft")
+    builder.add_edge("draft", "check")
+    builder.add_conditional_edges("check", route, ["fix", END])
+    builder.add_edge("fix", "check")
+    return builder.compile()
+```
+
+The loop has an explicit budget, the validator always runs, and the caller can tell "no
+valid diagram" (`last_valid_diagram` is unset) from success. Ship the explanation
+without a diagram rather than a diagram that will not render.
+
+### Exercise 7
+
+Pick any LLM output in your system that has a machine-checkable format (SQL, JSON with
+business rules, Mermaid, a regex). Wrap it in a bounded check-and-repair loop and log
+how many attempts real traffic needs.
+
+---
+
+## Lab 8: Reliability engineering
+
+**Goal:** fail loudly, retry deliberately, and stay within budget.
+
+### 8.1 Retry at exactly one layer per failure type
+
+Codlis first retried inside its LLM helper (a custom HTTP transport with retries and a
+10-minute timeout), then moved retries to the node with
+`add_node(..., retry_policy=RetryPolicy(max_attempts=3))`. The analytics service
+retries at the Dagster op level with exponential backoff and jitter. Choose one layer
+per failure type:
+
+| Failure | Retry where |
+|---------|-------------|
+| Connection reset, 5xx from the provider | Provider client (`max_retries`) |
+| Throttling, timeouts of a whole step | Node `RetryPolicy` with backoff and jitter |
+| A business unit failing (one customer, one metric) | Orchestrator retry policy |
+| Invalid structured output | Structured-output retry (`handle_errors`) |
+
+Stacking retries multiplies: three layers of three attempts is 27 calls for one
+failure, all of them billed.
+
+### 8.2 Never turn errors into `None`
+
+Our structured-output helper caught every exception and returned `None`. The op that
+used it saved whatever it got, so the database filled with insight records whose content
+was `null`, and nothing failed loudly. The fix came in two commits: first a guard and a
+retry, then, after code review, the decisive change: a typed `LLMReturnedNoneError`,
+retried a few times and then *propagated*, so the existing error handling and alerting
+took over.
+
+```python
+class LLMReturnedNoneError(Exception):
+    """The model call completed but produced no usable output."""
+
+
+@retry(retried_exception=LLMReturnedNoneError, retries=3, delay=2)
+def _invoke_llm(self, prompt: str, config: ExecutionConfig) -> ParsedInsights:
+    response = invoke_llm_with_structured_output(prompt, ParsedInsights, execution_config=config)
+    if response is None:
+        raise LLMReturnedNoneError("LLM returned None")
+    return response
+```
+
+`None` is not an error-handling strategy.
+
+### 8.3 Classify failures into result types
+
+The insight service returns either `GenerateInsightSuccess(insight)` or
+`GenerateInsightFailure(status_code)`, with HTTP-like codes: 404 when there is no data,
+429 when the provider throttled, 500 for everything else. Throttling is recognized from
+the provider error code. Those codes go into structured logs with latency, so "how many
+insights failed yesterday, and why" is a dashboard, not an investigation.
+
+### 8.4 Budgets for loops, tools and time
+
+- `recursion_limit` on every invocation (Lab 2).
+- `ModelCallLimitMiddleware` and `ToolCallLimitMiddleware` with `create_agent`.
+- Timeouts on the HTTP client, and in recent LangGraph releases a per-node `timeout=`
+  on `add_node`.
+- A counter in state for hand-written loops (Lab 7).
+
+### 8.5 Model upgrades are deployments
+
+We have upgraded the model several times. One upgrade broke every call with a
+validation error, because the newer model rejects `temperature` and `top_p` in the same
+request. Keep model parameters in a single factory, keep model IDs in per-environment
+settings, and treat an upgrade like a release: run the evals (Lab 10), deploy to
+staging, watch the failure codes.
+
+### 8.6 Pre-flight checks and graceful degradation
+
+- Check that there is data before starting an agent. No data means a 404 failure and no
+  model call.
+- If the RCA fails, log it and still send the alert without an explanation. The
+  feature is optional; the alert is not.
+
+### 8.7 Idempotency and persistence
+
+- Scheduled jobs start with an "init run" step that skips the whole job if a run for
+  that period already exists, so a re-trigger cannot produce a duplicate run.
+- Codlis's Celery task uses `acks_late=True`, so a worker crash re-delivers the job, and
+  it persists each stage's output as soon as that stage finishes, so partial answers
+  survive.
+- For long runs, human approval steps, or resuming after a crash, use a
+  **checkpointer** with a `thread_id`. Checkpoints are written at super-step
+  boundaries, and an interrupted node restarts from its beginning, so side effects
+  before the interruption must be idempotent. Neither of our systems needs this yet, but
+  it is the first thing to reach for when a run outgrows one process.
+
+### Exercise 8
+
+Grep your codebase for `except Exception` blocks around model calls that return `None`
+or an empty object. For each one, decide: typed exception, retry, or genuinely optional
+result.
+
+---
+
+## Lab 9: Observability
+
+**Goal:** be able to answer "what did the agent do for customer X yesterday?" in a
+minute.
+
+### 9.1 Tags and metadata on every run
+
+Every agent execution in the analytics service carries an `ExecutionConfig` that becomes
+the LangChain `RunnableConfig`:
+
+```python
+@dataclass
+class ExecutionConfig:
+    metadata: dict = field(default_factory=dict)
+    run_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    tags: list[Tag] = field(default_factory=list)
+    environment: str = settings.ENV_NAME
+
+    def get_runnable_config(self) -> RunnableConfig:
+        tags = [t.to_string() for t in self.tags] + [f"environment:{self.environment}"]
+        metadata = self.metadata | {"run_id": str(self.run_id), "environment": self.environment}
+        return {"tags": tags, "metadata": metadata}
+```
+
+Tags such as `organization_id:42`, `alert_id:1337` and `schedule_type:daily` make
+LangSmith traces filterable by the identifiers support people actually have. The
+playground endpoint returns the run id to the caller, so "open the trace" is one click.
+
+### 9.2 Stream progress to users
+
+LangGraph emits an `updates` event when a node *finishes*. Codlis maps the finished stage
+to the label of the *next* stage, so the UI says "Creating diagram..." while the
+Illustrator is running, not after it is done:
+
+```python
+PREVIOUS_TO_NEXT_STAGE = {
+    Nodes.SCANNER: AgentStage(name=Nodes.ANALYZER, progress=40, desc="Analyzing dependencies..."),
+    Nodes.ANALYZER: AgentStage(name=Nodes.ARCHITECT, progress=50, desc="Exploring to find the answer..."),
+    Nodes.ARCHITECT: AgentStage(name=Nodes.ILLUSTRATOR, progress=70, desc="Creating diagram..."),
+    Nodes.ILLUSTRATOR: AgentStage(name=Nodes.PROOFREADER, progress=85, desc="Reviewing results..."),
+}
+
+for update in pipeline.stream(initial_state, config=config):  # stream_mode="updates" by default
+    node_name, state = next(iter(update.items()))
+    if stage := PREVIOUS_TO_NEXT_STAGE.get(node_name):
+        update_job_status(job_id, status=stage.name, progress=stage.progress, current_stage=stage.desc)
+    save_partial_answer(question_id, node_name, state)
+```
+
+For progress *inside* a long node, such as "312 of 2,000 functions summarized", emit
+custom events with `get_stream_writer()` and stream with
+`stream_mode=["updates", "custom"]`, adding `subgraphs=True` to receive events from
+nested graphs.
+
+### 9.3 Log the boring things
+
+- Every tool call, with its name (both base tool classes log this centrally).
+- The final prompt and raw response for single-call features.
+- Latency, status code and identifiers as structured log fields.
+- Never log secrets, and be deliberate about customer data in prompts and traces.
+
+### 9.4 Keep your Studio entry point alive
+
+`langgraph.json` lets `langgraph dev` and LangGraph Studio load a graph for interactive
+debugging. Ours points to a module that no longer exists, so Studio cannot load this
+service at all. Load it in CI, or delete it.
+
+### Exercise 9
+
+Pick one production run from yesterday and try to find its trace using only the
+customer id. If it takes longer than a minute, add the missing tag.
+
+---
+
+## Lab 10: Testing agents
+
+**Goal:** a test suite that is fast and deterministic at the bottom and honest about
+quality at the top.
+
+| Layer | What it tests | How | Runs |
+|-------|---------------|-----|------|
+| Unit | Tools, transforms, link converters, prompt builders | Plain pytest, snapshot files | Every commit |
+| Graph | Routing, loops, limits, state merging | Fake chat model with scripted tool calls | Every commit |
+| Service | Persistence, failure mapping, retries | Patch the agent's `execute` | Every commit |
+| Eval | Answer quality, tool trajectories | Real model, datasets, LangSmith | Prompt or model changes, nightly |
+
+### 10.1 Unit tests for tools, with snapshots
+
+The pivot-table transforms (written by the data analysts in Polars) are covered by
+snapshot tests per metric: input frames and expected output tables are committed as
+files, and any change in aggregation shows up as a diff. Fixed bugs become named
+regression tests, such as computing totals when the 28-day range is excluded.
+
+### 10.2 Graph tests with a fake model
+
+You do not need a real model to test routing. Script the messages the model would send:
+
+```python
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+
+
+class ScriptedChatModel(GenericFakeChatModel):
+    """Replays scripted AIMessages; structured output returns scripted objects."""
+
+    structured: list = []
+
+    def bind_tools(self, tools, **kwargs):
+        return self  # the script already contains the tool calls we want
+
+    def with_structured_output(self, schema, **kwargs):
+        answers = iter(self.structured)
+        return RunnableLambda(lambda _input: next(answers))
+
+
+def test_agent_calls_tool_then_formats():
+    llm = ScriptedChatModel(
+        messages=iter([
+            AIMessage("", tool_calls=[{"name": "get_last_evaluations", "args": {"alert_id": 1}, "id": "c1"}]),
+            AIMessage("Carrier A caused it"),
+        ]),
+        structured=[RCA(summary="Carrier A caused it", details=[])],
+    )
+    graph = build_react_agent(llm, [get_last_evaluations], RCA)
+    assert run_agent(graph, "You are an analyst", "alert 1 breached").summary == "Carrier A caused it"
+
+
+def test_agent_stops_at_recursion_limit():
+    looping = ScriptedChatModel(messages=iter(
+        AIMessage("", tool_calls=[{"name": "get_last_evaluations", "args": {"alert_id": 1}, "id": f"c{i}"}])
+        for i in range(50)
+    ))
+    graph = build_react_agent(looping, [get_last_evaluations], RCA)
+    with pytest.raises(GraphRecursionError):
+        run_agent(graph, "sys", "task", max_steps=6)
+```
+
+The same fake works with `create_agent`: script a final tool call named after the
+response schema (`"RCA"`), and `result["structured_response"]` is populated.
+
+### 10.3 Service tests: patch the agent, test everything around it
+
+```python
+@patch("shared.agents.react_agent.ReActAgent.execute", return_value=None)
+def test_returns_unknown_error_when_agent_returns_none(self, _):
+    result = self.service.execute()
+    assert isinstance(result, GenerateInsightFailure)
+    assert result.status_code == InsightGenerationStatus.UNKNOWN_ERROR
+```
+
+Add one test per failure code (throttling, no data, exception) and one for "the RCA
+failed, the alert was still sent".
+
+### 10.4 In-memory infrastructure behind interfaces
+
+Codlis's tools depend on repository interfaces (`CodeFunctionRepository`,
+`GraphRepository`, ...), with a Neo4j implementation for production and a NetworkX one
+in memory for tests. That makes tool tests fast and hermetic. Choose the implementation
+by injection (Lab 4.2), not by sniffing `sys.argv` for "pytest".
+
+### 10.5 Trajectory evals
+
+For agents, the *path* matters as much as the answer: did it look at the pivot tables
+before blaming a holiday? `agentevals` compares an agent's tool calls against a
+reference:
+
+```python
+from agentevals.trajectory.match import create_trajectory_match_evaluator
+
+evaluator = create_trajectory_match_evaluator(
+    trajectory_match_mode="superset",  # the agent may do more, but must do at least this
+    tool_args_match_mode="ignore",
+)
+result = graph.invoke({"messages": [SystemMessage(SYSTEM_PROMPT), HumanMessage(alert_json)]})
+score = evaluator(outputs=result["messages"], reference_outputs=reference_trajectory)
+assert score["score"] is True
+```
+
+Use `strict` when order matters, `unordered` or `superset` when it does not, and an
+LLM-as-judge evaluator for the quality of the final text. Build the dataset from real
+cases, especially the ones customers complained about, and run it whenever a prompt,
+tool description or model changes.
+
+### 10.6 A prompt playground for non-engineers
+
+The analytics service exposes an authenticated "mock agent" endpoint. It takes a
+system prompt, a user prompt template, an LLM configuration, and *mocked results for
+each tool*, runs the real agent graph, and returns the structured output plus the run
+id. Anyone with access can iterate on a prompt against frozen evidence, without an
+engineer and without touching a database, and the winning prompt becomes a pull
+request. This is where the `mocked_tool_result` field from Lab 3 pays off.
+
+### Exercise 10
+
+Write a graph test for your agent's unhappy path: the model calls a tool that returns
+an error, then recovers. Assert that the error message reached the model.
+
+---
+
+## Lab 11: Cost and latency
+
+**Goal:** spend model calls only where they change the outcome.
+
+### 11.1 Route models by job, not by feature
+
+| Job | Model class |
+|-----|-------------|
+| Multi-step reasoning with tools (Architect, RCA) | Strongest model you can afford |
+| Formatting prose into a schema | Small, fast model |
+| Summarizing thousands of functions and files | Cheapest model that follows the format |
+| Short rewrites (question summaries) | Small model |
+
+Codlis maps product-facing agent names (`sweet`, `sour`) to internal model names, so the
+model behind a name can change without an API change. Its Analyzer moved to a much
+cheaper model in a commit whose message boils down to "use a simpler model because we
+don't have enough money", the most honest cost-engineering commit I have written.
+
+### 11.2 The cheapest call is the one you do not make
+
+- No data, no agent (Lab 8.6).
+- Docstrings before LLM summaries; functions of five lines or fewer keep their code as
+  the summary (Lab 5.4).
+- No question summary for questions under 80 characters; they are already short.
+- Skip entire stages with short-circuit nodes (Lab 4.6).
+
+### 11.3 Cache answers, not just responses
+
+Before running the pipeline, Codlis checks whether the question was already answered
+for this repository: first an exact match, then an LLM comparison against previous
+questions that requires `is_similar` and a confidence above 0.8. A hit returns in
+seconds instead of minutes. One caveat: comparing against *all* previous questions
+in one prompt grows linearly with history. Retrieve a few candidates with embeddings
+first, then let the model confirm.
+
+### 11.4 Cache the expensive build
+
+The knowledge graph and summaries for a repository are built once and reused by every
+later question. Key them by commit hash, not by "looks already scanned".
+
+### 11.5 Keep prompts cache-friendly
+
+Put the large, static parts (role, rules, tool descriptions, taxonomies) first and the
+per-task data last. Provider prompt caching rewards a stable prefix, and you get it for
+free if you followed Lab 6.1.
+
+### Exercise 11
+
+Export one day of traces and compute the cost per node. Find the most expensive node
+whose output a cheaper model or a code path could produce.
+
+---
+
+## Lab 12: The checklist
+
+Print this, put it in your pull request template, or turn it into a review skill.
+
+### Design
+
+- [ ] Each step is classified as code, single call, bounded loop or agent, with a reason
+      for every agent step.
+- [ ] The orchestrator owns business units; LangGraph owns reasoning units.
+
+### State and graph
+
+- [ ] State is split into input, intermediate and output parts; nodes return partial
+      updates.
+- [ ] Lists written by parallel branches have reducers; messages use `add_messages`.
+- [ ] Each stage is a subgraph with private working state.
+- [ ] Run-scoped dependencies travel in `context_schema`, not in state or globals.
+- [ ] Nodes with several outgoing edges are checked for unintended parallelism; no node
+      mixes `Command(goto=...)` with static edges.
+- [ ] Expensive stages start with a precise short-circuit check.
+- [ ] The rendered graph (`draw_mermaid()`) is in the docs or the pull request.
+
+### Tools
+
+- [ ] Tenant ids, timezones and roots are injected, never chosen by the model.
+- [ ] Outputs are aggregated, bounded and self-describing.
+- [ ] Descriptions say when to use the tool and when not to.
+- [ ] Recoverable errors are returned with a hint; infrastructure errors raise.
+- [ ] Security checks live in code and cover every path-like argument.
+- [ ] Every tool can return a mocked result.
+
+### Prompts
+
+- [ ] System prompt is static identity; the human message is the task.
+- [ ] Dates, arithmetic and thresholds are computed in code.
+- [ ] "Undetermined" or "nothing to report" is a valid, schema-supported answer.
+- [ ] Tool names and vocabularies in prompts are generated from code or tested against
+      it.
+
+### Output
+
+- [ ] Structured output via the API, with `max_tokens` sized for the largest schema.
+- [ ] Failures are distinguishable from blank results.
+- [ ] Links, HTML and formats are post-processed deterministically.
+- [ ] Repair loops are bounded and run the validator in code.
+
+### Reliability
+
+- [ ] One retry layer per failure type, with backoff and jitter.
+- [ ] No `except Exception: return None` around model calls.
+- [ ] Recursion, model-call and tool-call budgets are explicit.
+- [ ] Model upgrades go through evals and staging.
+- [ ] Jobs are idempotent; partial results are persisted per stage.
+
+### Observability
+
+- [ ] Every run carries tenant, entity, environment and run-id tags.
+- [ ] Users see progress per stage; long nodes emit custom progress events.
+- [ ] Failure codes and latency are logged as structured fields.
+
+### Testing
+
+- [ ] Tools and transforms have unit and snapshot tests.
+- [ ] Routing and limits are tested with a scripted fake model.
+- [ ] A trajectory and quality eval set runs on every prompt, tool or model change.
+- [ ] Non-engineers can iterate on prompts against mocked evidence.
+
+### Cost
+
+- [ ] Models are routed per job; a cheap model formats and summarizes.
+- [ ] Pre-flight checks and skip rules avoid needless calls.
+- [ ] Answers and expensive builds are cached by a precise key.
+
+## Wrap-up
+
+Two very different products taught the same lesson: the model is the smallest part of
+an LLM system. What decides whether it works on a Tuesday morning is ordinary
+engineering around the model: typed state, honest tools, deterministic post-processing,
+bounded loops, one retry layer, loud failures, tags on every trace, and tests that do
+not need the model at all.
+
+If I started these systems today, I would build the agents on `create_agent` with
+middleware instead of a hand-rolled builder, inject context with `Runtime` and
+`ToolRuntime` from day one, generate every tool and vocabulary reference in the prompts
+from code, and write the trajectory evals before the second prompt iteration, not after
+the first customer complaint.
+
+## References
+
+- Anthropic, [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents)
+- Anthropic, [Writing effective tools for agents, with agents](https://www.anthropic.com/engineering/writing-tools-for-agents)
+- LangGraph docs: [Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api),
+  [Durable execution](https://docs.langchain.com/oss/python/langgraph/durable-execution),
+  [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts),
+  [v1 migration](https://docs.langchain.com/oss/python/migrate/langgraph-v1)
+- LangChain docs: [Structured output](https://docs.langchain.com/oss/python/langchain/structured-output),
+  [Built-in middleware](https://docs.langchain.com/oss/python/langchain/middleware/built-in),
+  [v1 release notes](https://docs.langchain.com/oss/python/releases/langchain-v1)
+- LangSmith docs: [Trajectory evaluations](https://docs.langchain.com/langsmith/trajectory-evals),
+  and the [agentevals](https://github.com/langchain-ai/agentevals) repository

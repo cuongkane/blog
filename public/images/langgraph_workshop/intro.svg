@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 405" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#eef2ff"/>
+    </linearGradient>
+    <linearGradient id="spectrum" gradientUnits="userSpaceOnUse" x1="70" y1="0" x2="650" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#6366f1"/>
+    </marker>
+    <marker id="arrowSpectrum" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#6366f1"/>
+    </marker>
+    <marker id="arrowSpectrumStart" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#10b981"/>
+    </marker>
+  </defs>
+  <rect width="720" height="405" fill="url(#bg)"/>
+
+  <!-- Title -->
+  <text x="360" y="54" text-anchor="middle" font-size="30" font-weight="700" fill="#1e293b">Workflow Agents with LangGraph</text>
+  <text x="360" y="82" text-anchor="middle" font-size="14" font-weight="500" fill="#64748b" letter-spacing="3">A HANDS-ON WORKSHOP</text>
+
+  <!-- LEFT: deterministic workflow -->
+  <text x="40" y="128" font-size="12" font-weight="700" fill="#059669" letter-spacing="1.5">WORKFLOW</text>
+  <text x="40" y="144" font-size="11" fill="#94a3b8">code decides the path</text>
+
+  <g font-size="12" text-anchor="middle">
+    <rect x="40" y="166" width="120" height="34" rx="6" fill="#d1fae5" stroke="#10b981" stroke-width="1.5"/>
+    <text x="100" y="188" fill="#065f46">fetch history</text>
+    <rect x="40" y="226" width="120" height="34" rx="6" fill="#d1fae5" stroke="#10b981" stroke-width="1.5"/>
+    <text x="100" y="248" fill="#065f46">fetch breakdown</text>
+    <rect x="200" y="196" width="110" height="34" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.5"/>
+    <text x="255" y="218" fill="#92400e">one LLM call</text>
+  </g>
+  <g stroke="#64748b" stroke-width="1.5" fill="none">
+    <path d="M 160 183 L 180 183 L 180 207 L 197 207" marker-end="url(#arrowSlate)"/>
+    <path d="M 160 243 L 180 243 L 180 219 L 197 219" marker-end="url(#arrowSlate)"/>
+  </g>
+
+  <!-- divider -->
+  <line x1="360" y1="120" x2="360" y2="292" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="4 4"/>
+
+  <!-- RIGHT: agent loop -->
+  <text x="400" y="128" font-size="12" font-weight="700" fill="#4f46e5" letter-spacing="1.5">AGENT</text>
+  <text x="400" y="144" font-size="11" fill="#94a3b8">the model decides the path</text>
+
+  <g font-size="12" text-anchor="middle">
+    <rect x="400" y="196" width="100" height="34" rx="6" fill="#e0e7ff" stroke="#6366f1" stroke-width="1.5"/>
+    <text x="450" y="218" fill="#3730a3">reason</text>
+    <rect x="540" y="166" width="100" height="34" rx="6" fill="#ede9fe" stroke="#8b5cf6" stroke-width="1.5"/>
+    <text x="590" y="188" fill="#5b21b6">tools</text>
+    <rect x="540" y="226" width="100" height="34" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.5"/>
+    <text x="590" y="248" fill="#92400e">format</text>
+  </g>
+  <g stroke="#6366f1" stroke-width="1.5" fill="none">
+    <path d="M 500 205 C 515 190, 520 183, 537 183" marker-end="url(#arrowIndigo)"/>
+    <path d="M 540 193 C 522 200, 515 208, 503 213" marker-end="url(#arrowIndigo)"/>
+    <path d="M 500 222 C 515 236, 520 243, 537 243" marker-end="url(#arrowIndigo)"/>
+  </g>
+  <text x="662" y="188" font-size="10" fill="#94a3b8">loop</text>
+  <text x="662" y="248" font-size="10" fill="#94a3b8">once</text>
+
+  <!-- spectrum -->
+  <line x1="70" y1="320" x2="650" y2="320" stroke="url(#spectrum)" stroke-width="3" marker-start="url(#arrowSpectrumStart)" marker-end="url(#arrowSpectrum)"/>
+  <g font-size="11" fill="#475569" text-anchor="middle">
+    <text x="110" y="342">predictable</text>
+    <text x="110" y="356" fill="#94a3b8">cheap, testable</text>
+    <text x="360" y="342">start on the left; move right only</text>
+    <text x="360" y="356" fill="#94a3b8">when you can name what the workflow can't do</text>
+    <text x="610" y="342">flexible</text>
+    <text x="610" y="356" fill="#94a3b8">costly, needs guardrails</text>
+  </g>
+
+  <text x="360" y="388" text-anchor="middle" font-size="11" fill="#94a3b8">tools · state · retries · evals · cost — lessons from two production systems</text>
+</svg>
