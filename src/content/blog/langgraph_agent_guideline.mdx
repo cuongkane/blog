@@ -1,0 +1,437 @@
+---
+title: "Building Agents with LangGraph: Do's and Don'ts"
+description: "A concise guideline for developing LLM agents with LangGraph and LangChain: choosing the shape, the agent loop, state, graph wiring, tools, prompts, structured output, reliability, observability, testing and cost, written as do's and don'ts with short examples."
+image: "/images/langgraph_agent_guideline/intro.webp"
+date: "2024-12-29"
+author: "cuongkane"
+published: true
+tags: ["langgraph", "langchain", "ai-agents", "llm", "python"]
+---
+
+These are the rules I follow when building agents with LangGraph. They come from agents
+I have built and run, including **Codlis**, a multi-agent system that answers questions
+about a GitHub repository, plus guidance from Anthropic and the LangChain docs. The code
+uses the LangGraph and LangChain v1 APIs.
+
+## 1. Choose the shape first
+
+In a workflow, your code decides the path. In an agent, the model decides it. Most steps
+should be workflows.
+
+**Do**
+
+- Decide per step: plain code, one LLM call, a bounded loop, or an agent.
+- Start deterministic. Turn a step into an agent only when you can name what a fixed path
+  cannot do, for example when the data to look at depends on the case.
+- When a step always needs the same data, fetch it in code (in parallel) and make one
+  structured LLM call.
+- Keep business-level fan-out (per tenant, per scheduled item) in your job orchestrator,
+  and use LangGraph for the reasoning inside one unit.
+
+**Don't**
+
+- Reach for an agent because "it might be smarter". An agent step costs several model
+  calls and is harder to test and explain.
+- Let the model make a decision you could write as an `if`.
+
+## 2. The agent loop
+
+**Do**
+
+- Use `create_agent` for a standard tool-calling loop. It gives you structured output and
+  middleware: call limits, model fallbacks, summarization, human approval.
+- Write your own `StateGraph` when the loop is not plain ReAct (a repair loop, a planner,
+  a human step in the middle) or when you need per-node retry and cache policies.
+- Route with `Command(goto=..., update=...)` and type the return as `Command[Literal[...]]`,
+  so routing sits next to the decision and the graph can still be drawn.
+- Separate reasoning from formatting: let the model work with tools in prose, then turn
+  its final answer into the schema in its own step. A cheaper model can do the formatting.
+- Tell the model to put every conclusion in its final message when you format from it.
+- Set `recursion_limit` on every invoke. The default has changed across versions.
+
+**Don't**
+
+- Use `langgraph.prebuilt.create_react_agent` in new code. It is deprecated in favor of
+  `langchain.agents.create_agent`.
+- Treat the recursion limit as your budget. A `GraphRecursionError` gives the user
+  nothing, while call limits let the agent end gracefully.
+
+```python
+from langchain.agents import create_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
+from langchain.agents.structured_output import ToolStrategy
+
+agent = create_agent(
+    model=llm,
+    tools=[search_code, read_file],
+    system_prompt=SYSTEM_PROMPT,
+    response_format=ToolStrategy(Answer),  # typed result, retried on validation errors
+    middleware=[
+        ModelCallLimitMiddleware(run_limit=12, exit_behavior="end"),
+        ToolCallLimitMiddleware(tool_name="read_file", run_limit=5),
+    ],
+)
+answer = agent.invoke({"messages": [{"role": "user", "content": question}]})["structured_response"]
+```
+
+When you own the graph, keep the routing inside the node:
+
+```python
+def reason(state: AgentState) -> Command[Literal["act", "format"]]:
+    ai_message = llm_with_tools.invoke(state.messages)
+    next_node = "act" if ai_message.tool_calls else "format"
+    return Command(goto=next_node, update={"messages": [ai_message]})
+```
+
+## 3. State
+
+**Do**
+
+- Keep state small and typed. Pydantic validates the input; `TypedDict` is lighter.
+- Return partial updates, a dict of the keys you changed, from every node.
+- Use `add_messages` for message lists. It de-duplicates by id and lets a node replace a
+  message.
+- Put a reducer such as `Annotated[list[T], operator.add]` on every key that parallel
+  branches write. Without one, LangGraph raises `InvalidUpdateError`.
+- Make each stage a subgraph with its own state. The parent state is only the hand-off
+  contract; message histories and scratchpads stay inside the stage.
+- Pass run-scoped dependencies (model names, tenant id, repository path, clients) through
+  `context_schema` and `Runtime`.
+
+**Don't**
+
+- Keep dependencies in state or module-level singletons, or pick an implementation by
+  checking whether pytest is running. Inject them, and let tests pass a different context.
+- Index optional fields of the `invoke()` result with `[]`. Keys no node wrote are
+  missing from the returned dict, so use `.get()`.
+
+```python
+@dataclass
+class Context:
+    repo_path: str
+    cheap_model: str
+
+
+def explore(state: StageState, runtime: Runtime[Context]) -> dict:
+    return {"scratchpad": list_files(runtime.context.repo_path)}
+
+
+builder = StateGraph(StageState, context_schema=Context)
+# ... nodes and edges ...
+graph.invoke({"question": question}, context=Context(repo_path="/repos/acme", cheap_model="small"))
+```
+
+## 4. Graph wiring
+
+**Do**
+
+- Render the graph with `graph.get_graph().draw_mermaid()` and review it like code.
+- Keep node names as constants shared by edges, `Command(goto=...)`, progress reporting
+  and tests.
+- Fan out over N items with `Send`, merge the results with a reducer, and cap parallelism
+  with `config={"max_concurrency": n}`.
+- Start expensive stages with a check node that jumps to `END` when the work is already
+  done. Key the check precisely, for example by repository and commit hash.
+
+**Don't**
+
+- Read two edges from one node as "first this, then that". Both targets run in the same
+  super-step, in parallel.
+- Return `Command(goto=...)` from a node that also has a static edge. Both paths run.
+
+Codlis's analyzer had the first bug:
+
+```python
+builder.add_edge("analyze_functions", "extract_class_docs")
+builder.add_edge("analyze_functions", "analyze_classes")  # runs in parallel with the line above
+```
+
+The class analyzer pays the model to summarize every class without a summary, and the
+docstring extractor fills summaries in for free. In parallel, we paid for summaries the
+docstrings already had. Chaining `extract_class_docs` into `analyze_classes` fixes it.
+
+A fan-out that retries one item without re-running the others:
+
+```python
+def fan_out(state: BatchState) -> list[Send]:
+    return [Send("process_item", {"item_id": i}) for i in state["item_ids"]]
+
+
+builder.add_node(
+    "process_item",
+    process_item,
+    retry_policy=RetryPolicy(max_attempts=3, backoff_factor=2.0, jitter=True),
+)
+builder.add_conditional_edges(START, fan_out, ["process_item"])
+builder.add_edge("process_item", "combine")  # runs once, after every item
+```
+
+## 5. Tools
+
+The model sees only a tool's name, description, argument schema and output. Treat them
+as a user interface.
+
+**Do**
+
+- Inject values the model must not choose (tenant id, timezone, root path) with
+  `ToolRuntime`. They never appear in the schema the model sees.
+- Return small, pre-aggregated outputs that describe themselves: field descriptions,
+  totals, and a `truncated` flag when results are capped.
+- Write the description as a prompt: what the tool does, when to use it, when not to.
+- Return recoverable errors (bad path, unknown name) as data with a hint, so the next turn
+  can fix the call. Raise infrastructure errors, so retries and alerts fire.
+- Enforce limits and security inside the tool, in code.
+- Keep the toolbox small and consistently named (`search_*`, `get_*`, `read_*`). Add a
+  composite tool for lookups the model always chains, such as "a function with its
+  callers, callees and their summaries".
+- Let every tool return a canned result when configured, for tests and prompt experiments.
+
+**Don't**
+
+- Let the model pass identifiers it could copy wrong from the prompt.
+- Return raw rows and leave the arithmetic to the model.
+- Rely on a prompt instruction such as "only read files in this directory" as a guardrail.
+- Validate paths with `str.startswith`: `/repos/acme-evil` starts with `/repos/acme`.
+  Check every path argument, not only the argument names you remember.
+- Assume exceptions become tool messages. `ToolNode` converts only argument-validation
+  errors by default, and `handle_tool_error=True` catches only `ToolException`.
+
+```python
+@dataclass
+class RunContext:
+    repo_root: str
+
+
+class ToolError(BaseModel):
+    error: str
+    hint: str
+
+
+def resolve_inside(root: str, candidate: str) -> Path | None:
+    root_path = Path(root).resolve()
+    path = (root_path / candidate).resolve()  # handles ../, absolute paths and symlinks
+    return path if path.is_relative_to(root_path) else None
+
+
+@tool
+def read_file(path: str, runtime: ToolRuntime[RunContext]) -> str | ToolError:
+    """Read a source file of the repository. `path` is relative to the repository root."""
+    resolved = resolve_inside(runtime.context.repo_root, path)
+    if resolved is None:
+        return ToolError(error=f"{path} is outside the repository", hint="Use a path relative to the root.")
+    if not resolved.is_file():
+        return ToolError(error=f"{path} does not exist", hint="Call search_file_by_name first.")
+    return resolved.read_text()[:20_000]
+```
+
+## 6. Prompts and context
+
+**Do**
+
+- Put identity, rules and vocabularies in a static system prompt, and the task data in
+  the human message. A stable prefix also gets cheaper with provider prompt caching.
+- Compute dates, unit conversions, percentages and thresholds in code, once, and pass the
+  same values to the prompt and to the tools.
+- Give the model an honest way out: "undetermined" or an empty list must be valid answers
+  that the schema allows.
+- Enforce closed vocabularies in the schema (`Literal` or `Enum`), not only in the prompt.
+- Generate tool names and vocabularies in the prompt from code, or test the prompt
+  against the code.
+- Keep prompts as files next to their node, reviewed like code.
+- Serialize task input compactly, for example with `model_dump_json(exclude_unset=True)`.
+
+**Don't**
+
+- Ask the model to do arithmetic or date math, or hide date offsets inside tools. If the
+  prompt says one day and the data covers another, the model will report the wrong day,
+  confidently.
+- Let prompts drift from code. Codlis's explorer prompt described a "148-tag taxonomy"
+  (there are 111), recommended six tags that do not exist, and listed a tool that does not
+  exist. Each mismatch costs a wasted tool call per question.
+- Let internals leak into user-facing text: tool names, table names, internal thresholds.
+
+A small test catches drift:
+
+```python
+def test_prompt_mentions_only_real_tools():
+    tool_names = {t.name for t in build_tools("/tmp/repo")}
+    mentioned = set(re.findall(r"`((?:search|get|read)_[a-z_]+)`", SYSTEM_PROMPT))
+    assert mentioned <= tool_names, mentioned - tool_names
+```
+
+## 7. Structured output
+
+**Do**
+
+- Use the provider's structured output: `with_structured_output`, or
+  `response_format=ProviderStrategy(...)` or `ToolStrategy(...)` with `create_agent`.
+- Write `Field(description=...)` as instructions. The model reads them.
+- Size `max_tokens` for the largest output. Truncated JSON shows up as a validation error.
+- Post-process deterministically: rewrite links (Codlis pins source links to the analyzed
+  commit), sanitize HTML, normalize formats.
+- Check machine-checkable output (Mermaid, SQL, business rules) in code, and repair it in
+  a bounded loop.
+
+**Don't**
+
+- Ask for "JSON only" in the prompt and parse the text yourself.
+- Return a blank object when parsing fails. A failure must look different from an empty
+  answer.
+- Leave validation to a tool the model may skip, or take the final result from the
+  arguments of the last tool call.
+
+```python
+MAX_REPAIRS = 3
+
+
+def check(state: DiagramState) -> dict:
+    return {"error": validate_mermaid(state.diagram)}  # always runs: code, not a tool call
+
+
+def route(state: DiagramState) -> Literal["fix", "__end__"]:
+    if state.error is None or state.attempts >= MAX_REPAIRS:
+        return END  # if error is still set, ship the answer without the diagram
+    return "fix"
+
+
+builder.add_conditional_edges("check", route, ["fix", END])
+builder.add_edge("fix", "check")  # fix increments state.attempts
+```
+
+## 8. Reliability
+
+**Do**
+
+- Retry each failure type at exactly one layer: the client for connection errors, a node
+  `RetryPolicy` with backoff and jitter for throttling and timeouts, the orchestrator for
+  whole units of work, `ToolStrategy(handle_errors=...)` for invalid structured output.
+- Return typed results (success, no data, throttled, failed) and log the failure class.
+- Budget every loop: `recursion_limit`, model and tool call limits, timeouts (recent
+  versions accept `timeout=` on `add_node`), and a counter for hand-written loops.
+- Check preconditions before starting an agent. No data, no model call.
+- Treat a model upgrade as a deployment. A newer model can reject parameters the old one
+  accepted, such as `temperature` together with `top_p`. Run the evals, use staging.
+- Make runs idempotent and persist each stage's result as soon as it finishes. For long
+  runs, resumes and human approval, use a checkpointer with a `thread_id`, and keep side
+  effects idempotent: an interrupted node restarts from its beginning.
+- Degrade gracefully: when an optional AI step fails, ship the rest.
+
+**Don't**
+
+- Wrap model calls in `except Exception: return None`. The `None` gets saved and nothing
+  fails loudly. Raise a typed error, retry a few times, then let it propagate.
+- Stack retries. Three layers of three attempts is 27 billed calls for one failure.
+
+## 9. Observability
+
+**Do**
+
+- Tag every run with the identifiers support people have, through
+  `config={"tags": [...], "metadata": {...}}`. Traces become searchable by tenant,
+  entity, environment and run id.
+- Return the run id to whoever triggered the run.
+- Stream `updates` for stage progress and emit custom events with `get_stream_writer()`
+  for progress inside long nodes. Add `subgraphs=True` to receive events from nested
+  graphs.
+- Log every tool call, latency and failure class as structured fields.
+- Keep `langgraph.json` loadable, for example by loading it in CI, so LangGraph Studio
+  keeps working.
+
+**Don't**
+
+- Label progress with the node that just finished. `updates` arrive after a node
+  completes, so show the label of the next stage.
+- Send secrets or unnecessary personal data into prompts and traces.
+
+```python
+for mode, chunk in graph.stream(inputs, config, stream_mode=["updates", "custom"]):
+    if mode == "updates":
+        finished = next(iter(chunk))
+        report_stage(NEXT_STAGE_LABEL.get(finished))
+    else:
+        report_detail(chunk)  # e.g. {"done": 312, "total": 2000}
+```
+
+## 10. Testing
+
+**Do**
+
+- Unit-test tools and data transforms without a model. Use snapshot files for tabular
+  output.
+- Test routing, loops and limits with a scripted fake chat model.
+- Test the service around the agent by patching the agent call: persistence, failure
+  mapping, retries.
+- Put infrastructure behind interfaces and use in-memory implementations in tests. Codlis
+  swaps its Neo4j repositories for NetworkX ones.
+- Run trajectory and LLM-as-judge evals on real cases whenever a prompt, a tool
+  description or the model changes.
+
+**Don't**
+
+- Call a real model in unit tests.
+- Evaluate only the final answer. Check which tools the agent called, too.
+
+```python
+class ScriptedChatModel(GenericFakeChatModel):
+    structured: list = []
+
+    def bind_tools(self, tools, **kwargs):
+        return self  # the script already contains the tool calls
+
+    def with_structured_output(self, schema, **kwargs):
+        answers = iter(self.structured)
+        return RunnableLambda(lambda _input: next(answers))
+
+
+llm = ScriptedChatModel(
+    messages=iter([
+        AIMessage("", tool_calls=[{"name": "read_file", "args": {"path": "app.py"}, "id": "1"}]),
+        AIMessage("The entry point is app.py"),
+    ]),
+    structured=[Answer(text="The entry point is app.py")],
+)
+```
+
+```python
+from agentevals.trajectory.match import create_trajectory_match_evaluator
+
+evaluator = create_trajectory_match_evaluator(
+    trajectory_match_mode="superset",  # may do more, must do at least the reference steps
+    tool_args_match_mode="ignore",
+)
+assert evaluator(outputs=result["messages"], reference_outputs=reference)["score"]
+```
+
+## 11. Cost and latency
+
+**Do**
+
+- Route models by job: the strongest model for reasoning with tools, a small one for
+  formatting, bulk summaries and short rewrites.
+- Map product-facing names to model IDs, so you can swap models without an API change.
+- Skip calls you do not need: use free information first (docstrings), keep trivial inputs
+  as they are (a five-line function is its own summary), filter out tests and docs.
+- Summarize large inputs bottom-up, so each call reads child summaries instead of raw
+  content.
+- Cache answers (exact match first, then embedding retrieval plus a model check) and cache
+  expensive builds by a precise key.
+- Batch bulk calls with `.batch(inputs, config={"max_concurrency": n}, return_exceptions=True)`.
+
+**Don't**
+
+- Compare a new request against your whole history in one prompt. Retrieve a few
+  candidates first.
+- Push concurrency past the provider's rate limit. Throttling retries cost more than
+  waiting.
+
+## References
+
+- Anthropic, [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents)
+- Anthropic, [Writing effective tools for agents](https://www.anthropic.com/engineering/writing-tools-for-agents)
+- LangGraph: [Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api),
+  [Durable execution](https://docs.langchain.com/oss/python/langgraph/durable-execution),
+  [v1 migration](https://docs.langchain.com/oss/python/migrate/langgraph-v1)
+- LangChain: [Structured output](https://docs.langchain.com/oss/python/langchain/structured-output),
+  [Built-in middleware](https://docs.langchain.com/oss/python/langchain/middleware/built-in)
+- LangSmith: [Trajectory evaluations](https://docs.langchain.com/langsmith/trajectory-evals),
+  [agentevals](https://github.com/langchain-ai/agentevals)
